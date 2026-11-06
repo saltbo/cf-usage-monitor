@@ -14,6 +14,16 @@ export const SAMPLE_INTERVAL_MINUTES = 10;
 const HISTORY_LIMIT = 24 * 6;
 const HOUR_MS = 60 * 60 * 1_000;
 const DAY_MS = 24 * HOUR_MS;
+// One busy hour must not be extrapolated over a whole cycle: projections use
+// the pace measured across the monitor's own samples, and only once enough of
+// the current period has been observed.
+const SUSTAINED_WINDOW_MS = 24 * HOUR_MS;
+const MIN_SUSTAINED_HOURS = 6;
+// A pace that would exhaust the remaining quota this soon is a runaway that
+// cannot wait for sustained history.
+const RUNAWAY_HORIZON_HOURS = 6;
+const RECOVERY_PROJECTED_RATIO = 0.9;
+const MAX_REMINDER_MINUTES = 24 * 60;
 
 export type RiskLevel = "normal" | "warning" | "critical" | "exceeded";
 export type AlertPolicy = "strict" | "track_only";
@@ -118,7 +128,11 @@ export function detectQuotaRisks(
     snapshot.failures.map((failure) => failure.collector),
   );
   const evaluations = METRIC_NAMES.map((metric) => {
-    const evaluation = evaluateMetric(metric, snapshot);
+    const evaluation = evaluateMetric(
+      metric,
+      snapshot,
+      previous.metrics[metric]?.samples ?? [],
+    );
     if (!failedCollectors.has(collectorForMetric(metric))) {
       return evaluation;
     }
@@ -180,10 +194,9 @@ export function detectQuotaRisks(
         metricState.incident.worstProjectedRatio,
         evaluation.projectedRatio,
       );
-      metricState.recoveryStreak =
-        evaluation.recentHourlyUsage < evaluation.baselineHourlyUsage
-          ? metricState.recoveryStreak + 1
-          : 0;
+      metricState.recoveryStreak = isCalm(evaluation)
+        ? metricState.recoveryStreak + 1
+        : 0;
 
       if (metricState.recoveryStreak >= config.recoverySamples) {
         recoveries.push({
@@ -205,7 +218,12 @@ export function detectQuotaRisks(
 
       const reminderDue =
         nowMs - Date.parse(metricState.incident.lastNotifiedAt) >=
-        config.reminderMinutes * 60 * 1_000;
+        reminderIntervalMinutes(
+          config.reminderMinutes,
+          metricState.incident.notificationCount,
+        ) *
+          60 *
+          1_000;
       if (metricState.recoveryStreak === 0 && reminderDue) {
         metricState.incident.notificationCount += 1;
         metricState.incident.lastNotifiedAt = snapshot.measuredAt;
@@ -247,6 +265,31 @@ export function detectQuotaRisks(
   return { state, alerts, recoveries };
 }
 
+/**
+ * An overage cannot be undone within the period, so it calms down once the
+ * pace drops below the baseline. A projected risk calms down only with a
+ * margin below the quota, so it does not flap around the threshold.
+ */
+function isCalm(evaluation: QuotaEvaluation): boolean {
+  if (evaluation.risk === "exceeded") {
+    return evaluation.recentHourlyUsage < evaluation.baselineHourlyUsage;
+  }
+  return (
+    evaluation.risk !== "critical" &&
+    evaluation.projectedRatio < RECOVERY_PROJECTED_RATIO
+  );
+}
+
+function reminderIntervalMinutes(
+  baseMinutes: number,
+  notificationCount: number,
+): number {
+  return Math.min(
+    MAX_REMINDER_MINUTES,
+    baseMinutes * 2 ** (notificationCount - 1),
+  );
+}
+
 function collectorForMetric(metric: MetricName): string {
   if (metric === "r2.storage_gb_month") {
     return "r2_storage";
@@ -257,6 +300,7 @@ function collectorForMetric(metric: MetricName): string {
 export function evaluateMetric(
   metric: MetricName,
   snapshot: UsageSnapshot,
+  history: MetricState["samples"] = [],
 ): QuotaEvaluation {
   const definition = METRICS[metric];
   const usage = snapshot.values.find((value) => value.name === metric);
@@ -285,9 +329,15 @@ export function evaluateMetric(
     snapshot.measuredAt,
     period.end,
   );
+  const sustainedHourlyUsage = measureSustainedHourlyUsage(
+    history,
+    period.start,
+    snapshot.measuredAt,
+    used,
+  );
   const projectedUsage =
     used +
-    recentHourlyUsage *
+    (sustainedHourlyUsage ?? 0) *
       (dailyPeakStorage ? remainingFullDays * 24 : remainingHours);
   const projectedRatio = projectedUsage / quota;
   const forecast = buildStableForecast(metric, snapshot, period, used);
@@ -307,10 +357,14 @@ export function evaluateMetric(
           Date.parse(snapshot.measuredAt) +
             (remainingQuota / recentHourlyUsage) * HOUR_MS,
         ).toISOString();
+  const hoursToExhaustion =
+    recentHourlyUsage > 0 ? remainingQuota / recentHourlyUsage : Infinity;
+  const runaway =
+    hoursToExhaustion <= Math.min(RUNAWAY_HORIZON_HOURS, remainingHours);
   const risk: RiskLevel =
     usedRatio >= 1
       ? "exceeded"
-      : projectedRatio >= 1
+      : projectedRatio >= 1 || runaway
         ? "critical"
         : usedRatio >= 0.8 || projectedRatio >= 0.8
           ? "warning"
@@ -335,6 +389,35 @@ export function evaluateMetric(
     contributors: usage?.contributors ?? [],
     recentContributors: recent?.contributors ?? [],
   };
+}
+
+/**
+ * Average hourly usage across the trailing samples of the current period, or
+ * null until at least MIN_SUSTAINED_HOURS of the period have been observed.
+ */
+function measureSustainedHourlyUsage(
+  history: MetricState["samples"],
+  periodStart: string,
+  measuredAt: string,
+  used: number,
+): number | null {
+  const measuredAtMs = Date.parse(measuredAt);
+  const windowStartMs = Math.max(
+    Date.parse(periodStart),
+    measuredAtMs - SUSTAINED_WINDOW_MS,
+  );
+  const oldest = history.find((sample) => {
+    const sampledAtMs = Date.parse(sample.windowEnd);
+    return sampledAtMs > windowStartMs && sampledAtMs < measuredAtMs;
+  });
+  if (!oldest) {
+    return null;
+  }
+  const spanHours = (measuredAtMs - Date.parse(oldest.windowEnd)) / HOUR_MS;
+  if (spanHours < MIN_SUSTAINED_HOURS) {
+    return null;
+  }
+  return (used - oldest.used) / spanHours;
 }
 
 export function alertPolicyFor(

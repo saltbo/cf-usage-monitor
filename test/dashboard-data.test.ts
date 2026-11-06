@@ -116,10 +116,10 @@ function usage(): UsageSnapshot {
     })),
     recentValues: METRIC_NAMES.map((name) => ({
       name,
-      value: name === "d1.rows_written" ? 1_000_000 : 0,
+      value: name === "d1.rows_written" ? 4_000_000 : 0,
       contributors:
         name === "d1.rows_written"
-          ? [{ id: "orders", name: "orders-db", value: 1_000_000 }]
+          ? [{ id: "orders", name: "orders-db", value: 4_000_000 }]
           : [],
     })),
     hourlySeries: METRIC_NAMES.map((name) => ({
