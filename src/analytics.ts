@@ -45,6 +45,7 @@ interface InstanceMetricDefinition {
   action?: string;
   actions?: ReadonlySet<string>;
   storage?: true;
+  websocketBilling?: true;
 }
 
 const BYTES_PER_GB = 1_000_000_000;
@@ -55,6 +56,11 @@ const DAY_MS = 24 * HOUR_MS;
 const HOURLY_TREND_LOOKBACK_MS = 2 * DAY_MS;
 const DAILY_TREND_LOOKBACK_MS = 6 * DAY_MS;
 const DAILY_TREND_CHUNK_MS = 31 * DAY_MS;
+// Cloudflare bills incoming WebSocket messages at a 20:1 ratio, while the
+// analytics datasets report them at their raw count. See
+// https://developers.cloudflare.com/durable-objects/platform/pricing/
+const WEBSOCKET_MESSAGE_BILLING_RATIO = 20;
+const HIBERNATION_INVOCATION_TYPE = "hibernation";
 
 const R2_CLASS_A = new Set([
   "ListBuckets",
@@ -192,13 +198,13 @@ const collectors: Collector[] = [
     product: "durable_objects",
     query: (includeTrends, includeContributors) => usageQuery(
       "durableObjectsInvocationsAdaptiveGroups",
-      `${includeContributors ? "dimensions { namespaceId } " : ""}sum { requests }`,
+      `dimensions { ${includeContributors ? "namespaceId " : ""}type } sum { requests }`,
       includeTrends,
     ),
     extract: (account, names) =>
       extractDual(account, (rows) => [
         metricFromRows(
-          rows,
+          billableDurableObjectRows(rows),
           "durable_objects.requests",
           ["sum", "requests"],
           ["dimensions", "namespaceId"],
@@ -342,8 +348,9 @@ const INSTANCE_METRICS = {
   "durable_objects.requests": {
     dataset: "durableObjectsInvocationsAdaptiveGroups",
     resourceField: "namespaceId",
-    selection: "sum { requests }",
+    selection: "dimensions { type } sum { requests }",
     valuePath: ["sum", "requests"],
+    websocketBilling: true,
   },
   "queues.operations": {
     dataset: "queueMessageOperationsAdaptiveGroups",
@@ -607,7 +614,11 @@ function extractInstanceSeries(
     const value =
       getNumberAtPath(row, definition.valuePath) *
       (definition.multiplier ?? 1);
-    byTimestamp.set(timestamp, (byTimestamp.get(timestamp) ?? 0) + value);
+    const billable =
+      definition.websocketBilling && isHibernationInvocation(row)
+        ? value / WEBSOCKET_MESSAGE_BILLING_RATIO
+        : value;
+    byTimestamp.set(timestamp, (byTimestamp.get(timestamp) ?? 0) + billable);
   }
   return [...byTimestamp.entries()]
     .map(([timestamp, value]) => ({ timestamp, value }))
@@ -1046,6 +1057,37 @@ function r2Metric(
     ["sum", "requests"],
     ["dimensions", "bucketName"],
   );
+}
+
+function isHibernationInvocation(row: Record<string, unknown>): boolean {
+  return (
+    getOptionalStringAtPath(row, ["dimensions", "type"]) ===
+    HIBERNATION_INVOCATION_TYPE
+  );
+}
+
+/**
+ * Rewrites raw Durable Object invocation rows into billable requests. HTTP,
+ * alarm and RPC invocations are billed 1:1, while WebSocket events from the
+ * Hibernation API (delivered as `hibernation` rows) are billed at 1/20.
+ */
+function billableDurableObjectRows(
+  rows: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  return rows.map((row) => {
+    if (!isHibernationInvocation(row)) {
+      return row;
+    }
+    return {
+      ...row,
+      sum: {
+        ...asRecord(row.sum, "sum"),
+        requests:
+          getNumberAtPath(row, ["sum", "requests"]) /
+          WEBSOCKET_MESSAGE_BILLING_RATIO,
+      },
+    };
+  });
 }
 
 function metricFromRows(

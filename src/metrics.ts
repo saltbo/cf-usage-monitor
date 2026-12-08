@@ -5,7 +5,7 @@ export const PRODUCTS = {
   r2: { label: "R2", description: "Storage and Class A/B operations" },
   durable_objects: {
     label: "Durable Objects",
-    description: "Compute requests",
+    description: "Billable requests (WebSocket messages 20:1)",
   },
   queues: { label: "Queues", description: "Billable operations" },
   workers_ai: { label: "Workers AI", description: "Daily neurons" },

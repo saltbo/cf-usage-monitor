@@ -182,7 +182,10 @@ const resources = {
         d1: { label: "D1", description: "读取与写入行数" },
         kv: { label: "Workers KV", description: "键值操作" },
         r2: { label: "R2", description: "存储与 Class A/B 操作" },
-        durable_objects: { label: "Durable Objects", description: "计算请求" },
+        durable_objects: {
+          label: "Durable Objects",
+          description: "计费请求（WebSocket 消息按 1/20 折算）",
+        },
         queues: { label: "Queues", description: "可计费操作" },
         workers_ai: { label: "Workers AI", description: "每日神经元" },
         containers: { label: "Containers", description: "vCPU 时间" },
@@ -407,7 +410,10 @@ const resources = {
         d1: { label: "D1", description: "Rows read and written" },
         kv: { label: "Workers KV", description: "Key operations" },
         r2: { label: "R2", description: "Storage and Class A/B operations" },
-        durable_objects: { label: "Durable Objects", description: "Compute requests" },
+        durable_objects: {
+          label: "Durable Objects",
+          description: "Billable requests (WebSocket messages 20:1)",
+        },
         queues: { label: "Queues", description: "Billable operations" },
         workers_ai: { label: "Workers AI", description: "Daily neurons" },
         containers: { label: "Containers", description: "vCPU time" },
