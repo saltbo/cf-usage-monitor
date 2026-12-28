@@ -6,6 +6,7 @@ import {
 import { useTranslation } from "react-i18next";
 import type { DashboardMetric } from "../../shared/dashboard";
 import { shortTermUsageForecast } from "../../forecast";
+import { usesDailyPeakAverage } from "../../metrics";
 import {
   formatCompact,
   formatDate,
@@ -657,7 +658,7 @@ function buildTrendSlots(
   );
   const currentUnitStart = Math.floor(now / unit) * unit;
   const currentProgress = (now - currentUnitStart) / unit;
-  const usesFullUnitRate = metric.metric === "r2.storage_gb_month";
+  const usesFullUnitRate = usesDailyPeakAverage(metric.metric);
   const dailyOperatingLevel =
     grain === "daily"
       ? estimateDailyOperatingLevel(metric.hourly, now, usesFullUnitRate)

@@ -13,7 +13,7 @@ describe("R2 storage analytics", () => {
     const fetchMock = vi.fn().mockImplementation(
       async (_input: RequestInfo | URL, init?: RequestInit) => {
         const request = JSON.parse(String(init?.body)) as { query: string };
-        const account = request.query.includes("R2StorageUsage")
+        const account = request.query.includes("r2StorageAdaptiveGroups")
           ? storageAccount()
           : { cycle: [], recent: [], hourly: [], daily: [] };
         return graphqlResponse(account);
@@ -64,7 +64,7 @@ describe("R2 storage analytics", () => {
 
     const query = fetchMock.mock.calls
       .map((call) => JSON.parse(String(call[1]?.body)) as { query: string })
-      .find((request) => request.query.includes("R2StorageUsage"))?.query;
+      .find((request) => request.query.includes("r2StorageAdaptiveGroups"))?.query;
     expect(query).toContain("r2StorageAdaptiveGroups");
     expect(query).toContain("max { payloadSize metadataSize }");
     expect(fetchMock).toHaveBeenCalledTimes(2);

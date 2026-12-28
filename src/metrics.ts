@@ -5,7 +5,7 @@ export const PRODUCTS = {
   r2: { label: "R2", description: "Storage and Class A/B operations" },
   durable_objects: {
     label: "Durable Objects",
-    description: "Billable requests (WebSocket messages 20:1)",
+    description: "Requests, duration, SQLite rows and storage",
   },
   queues: { label: "Queues", description: "Billable operations" },
   workers_ai: { label: "Workers AI", description: "Daily neurons" },
@@ -102,6 +102,35 @@ export const METRICS = {
     quota: 1_000_000,
     period: "billing_cycle",
   },
+  "durable_objects.duration_gb_seconds": {
+    product: "durable_objects",
+    label: "Duration",
+    unit: "GB-seconds",
+    quota: 400_000,
+    period: "billing_cycle",
+  },
+  "durable_objects.rows_read": {
+    product: "durable_objects",
+    label: "Rows read",
+    unit: "rows",
+    quota: 25_000_000_000,
+    period: "billing_cycle",
+  },
+  "durable_objects.rows_written": {
+    product: "durable_objects",
+    label: "Rows written",
+    unit: "rows",
+    quota: 50_000_000,
+    period: "billing_cycle",
+  },
+  "durable_objects.storage_gb_month": {
+    product: "durable_objects",
+    label: "Storage",
+    unit: "GB-month",
+    quota: 5,
+    period: "billing_cycle",
+    usageModel: "daily_peak_average_30d",
+  },
   "queues.operations": {
     product: "queues",
     label: "Billable operations",
@@ -138,6 +167,14 @@ export const METRICS = {
 export type MetricName = keyof typeof METRICS;
 export const METRIC_NAMES = Object.keys(METRICS) as MetricName[];
 export const PRODUCT_NAMES = Object.keys(PRODUCTS) as ProductName[];
+
+export function usesDailyPeakAverage(metric: MetricName): boolean {
+  const definition = METRICS[metric];
+  return (
+    "usageModel" in definition &&
+    definition.usageModel === "daily_peak_average_30d"
+  );
+}
 
 export interface MetricContributor {
   id: string;
