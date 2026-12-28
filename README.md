@@ -43,7 +43,9 @@ React Router 负责浏览器页面路由，Hono 负责 `/api/*` 和 `/health`。
 - Billing API 读取真实订阅计费周期。
 - Billing Cost API 读取 usage-based 实际费用，并严格裁剪到当前计费周期；不包含固定套餐、税费或未出账费用。
 - GraphQL Analytics 查询当前周期、最近一小时、小时和每日趋势。
-- Durable Objects 入站 WebSocket 消息按 Cloudflare 计费口径 1/20 折算为可计费请求数（`hibernation` 类型），HTTP、alarm、RPC 调用按 1:1 计入，因此本页数值与账单口径一致，会小于 Analytics 原始指标。
+- Durable Objects 覆盖 SQLite 后端的全部计费项：请求数、计算时长（GB-s）、SQLite 读取与写入行数、SQLite 存储。旧的 KV 存储后端单独计费，不在监控范围内。
+- Durable Objects 入站 WebSocket 消息按 Cloudflare 计费口径 1/20 折算为可计费请求数，包括 Hibernation API 收到的消息（`hibernation` 类型）和普通 `accept()` 连接收到的消息（`inboundWebsocketMsgCount`）；HTTP、alarm、RPC 调用按 1:1 计入，因此会小于 Analytics 原始指标。
+- R2 与 Durable Objects 存储按每日峰值折算 GB-month，通常略高于账单。
 - 资源维度用于定位 Worker、D1、KV、R2、Queue 等贡献者。
 - 采集失败的指标保留最近可信状态，不会以零用量触发错误恢复。
 - 通知成功后才提交新的告警状态，投递失败会在后续周期重试。

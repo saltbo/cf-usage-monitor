@@ -44,8 +44,21 @@ interface InstanceMetricDefinition {
   multiplier?: number;
   action?: string;
   actions?: ReadonlySet<string>;
-  storage?: true;
+  storage?: StorageSource;
   websocketBilling?: true;
+}
+
+interface UsageSource {
+  dataset: string;
+  selection: string;
+  aliasSuffix?: string;
+}
+
+interface StorageSource {
+  metric: MetricName;
+  dataset: string;
+  resourceField: string;
+  sizeFields: ReadonlyArray<string>;
 }
 
 const BYTES_PER_GB = 1_000_000_000;
@@ -61,6 +74,29 @@ const DAILY_TREND_CHUNK_MS = 31 * DAY_MS;
 // https://developers.cloudflare.com/durable-objects/platform/pricing/
 const WEBSOCKET_MESSAGE_BILLING_RATIO = 20;
 const HIBERNATION_INVOCATION_TYPE = "hibernation";
+const DURABLE_OBJECT_INVOCATIONS = "durableObjectsInvocationsAdaptiveGroups";
+const DURABLE_OBJECT_PERIODIC = "durableObjectsPeriodicGroups";
+const PERIODIC_ALIAS_SUFFIX = "Periodic";
+const USAGE_WINDOWS = [
+  "cycle",
+  "recent",
+  "hourly",
+  "dailyOlder",
+  "daily",
+] as const;
+
+const R2_STORAGE: StorageSource = {
+  metric: "r2.storage_gb_month",
+  dataset: "r2StorageAdaptiveGroups",
+  resourceField: "bucketName",
+  sizeFields: ["payloadSize", "metadataSize"],
+};
+const DURABLE_OBJECT_STORAGE: StorageSource = {
+  metric: "durable_objects.storage_gb_month",
+  dataset: "durableObjectsSqlStorageGroups",
+  resourceField: "namespaceId",
+  sizeFields: ["storedBytes"],
+};
 
 const R2_CLASS_A = new Set([
   "ListBuckets",
@@ -190,27 +226,60 @@ const collectors: Collector[] = [
   {
     name: "r2_storage",
     product: "r2",
-    query: r2StorageQuery,
-    extract: (account) => extractR2Storage(account),
+    query: (includeTrends, includeContributors) =>
+      storageQuery(R2_STORAGE, includeTrends, includeContributors),
+    extract: (account) => extractStorage(account, R2_STORAGE),
   },
   {
     name: "durable_objects",
     product: "durable_objects",
-    query: (includeTrends, includeContributors) => usageQuery(
-      "durableObjectsInvocationsAdaptiveGroups",
-      `dimensions { ${includeContributors ? "namespaceId " : ""}type } sum { requests }`,
-      includeTrends,
-    ),
+    query: (includeTrends, includeContributors) => {
+      const namespace = includeContributors ? "namespaceId " : "";
+      return usageSourcesQuery(
+        [
+          {
+            dataset: DURABLE_OBJECT_INVOCATIONS,
+            selection: `dimensions { ${namespace}type } sum { requests }`,
+          },
+          {
+            dataset: DURABLE_OBJECT_PERIODIC,
+            selection: `${namespace ? `dimensions { ${namespace}} ` : ""}sum { duration rowsRead rowsWritten inboundWebsocketMsgCount }`,
+            aliasSuffix: PERIODIC_ALIAS_SUFFIX,
+          },
+        ],
+        includeTrends,
+      );
+    },
     extract: (account, names) =>
-      extractDual(account, (rows) => [
-        metricFromRows(
-          billableDurableObjectRows(rows),
-          "durable_objects.requests",
-          ["sum", "requests"],
-          ["dimensions", "namespaceId"],
-          names.durable_objects ?? {},
-        ),
-      ]),
+      extractDual(billableDurableObjectAccount(account), (rows) =>
+        (
+          [
+            ["durable_objects.requests", "requests"],
+            ["durable_objects.duration_gb_seconds", "duration"],
+            ["durable_objects.rows_read", "rowsRead"],
+            ["durable_objects.rows_written", "rowsWritten"],
+          ] as const
+        ).map(([metric, field]) =>
+          metricFromRows(
+            rows,
+            metric,
+            ["sum", field],
+            ["dimensions", "namespaceId"],
+            names.durable_objects ?? {},
+          ),
+        )),
+  },
+  {
+    name: "durable_objects_storage",
+    product: "durable_objects",
+    query: (includeTrends, includeContributors) =>
+      storageQuery(DURABLE_OBJECT_STORAGE, includeTrends, includeContributors),
+    extract: (account, names) =>
+      extractStorage(
+        account,
+        DURABLE_OBJECT_STORAGE,
+        names.durable_objects ?? {},
+      ),
   },
   {
     name: "queues",
@@ -343,14 +412,39 @@ const INSTANCE_METRICS = {
     resourceField: "bucketName",
     selection: "max { payloadSize metadataSize }",
     valuePath: ["max", "payloadSize"],
-    storage: true,
+    storage: R2_STORAGE,
   },
   "durable_objects.requests": {
-    dataset: "durableObjectsInvocationsAdaptiveGroups",
+    dataset: DURABLE_OBJECT_INVOCATIONS,
     resourceField: "namespaceId",
     selection: "dimensions { type } sum { requests }",
     valuePath: ["sum", "requests"],
     websocketBilling: true,
+  },
+  "durable_objects.duration_gb_seconds": {
+    dataset: DURABLE_OBJECT_PERIODIC,
+    resourceField: "namespaceId",
+    selection: "sum { duration }",
+    valuePath: ["sum", "duration"],
+  },
+  "durable_objects.rows_read": {
+    dataset: DURABLE_OBJECT_PERIODIC,
+    resourceField: "namespaceId",
+    selection: "sum { rowsRead }",
+    valuePath: ["sum", "rowsRead"],
+  },
+  "durable_objects.rows_written": {
+    dataset: DURABLE_OBJECT_PERIODIC,
+    resourceField: "namespaceId",
+    selection: "sum { rowsWritten }",
+    valuePath: ["sum", "rowsWritten"],
+  },
+  "durable_objects.storage_gb_month": {
+    dataset: "durableObjectsSqlStorageGroups",
+    resourceField: "namespaceId",
+    selection: "max { storedBytes }",
+    valuePath: ["max", "storedBytes"],
+    storage: DURABLE_OBJECT_STORAGE,
   },
   "queues.operations": {
     dataset: "queueMessageOperationsAdaptiveGroups",
@@ -380,7 +474,7 @@ export async function collectInstanceUsage(
   cycleStart: string,
   measuredAt: string,
 ): Promise<InstanceUsageTrends> {
-  const definition = INSTANCE_METRICS[metric];
+  const definition: InstanceMetricDefinition = INSTANCE_METRICS[metric];
   const measuredAtMs = Date.parse(measuredAt);
   const dailyWindow = dailyTrendWindow(cycleStart, measuredAt);
   const data = await queryAnalytics(
@@ -396,7 +490,9 @@ export async function collectInstanceUsage(
       end: measuredAt,
     },
   );
-  const account = getAccount(data);
+  const account = definition.websocketBilling
+    ? billableDurableObjectAccount(getAccount(data))
+    : getAccount(data);
   const hourly = extractInstanceSeries(
     getArray(account, "hourly"),
     "datetimeHour",
@@ -530,16 +626,16 @@ export async function collectQuotaUsage(
 
 function instanceUsageQuery(definition: InstanceMetricDefinition): string {
   if (definition.storage) {
-    return r2StorageInstanceQuery(definition);
+    return storageInstanceQuery(definition.storage);
   }
-  const hourlySelection = withInstanceTimeDimension(
-    definition.selection,
-    "datetimeHour",
-  );
-  const dailySelection = withInstanceTimeDimension(
-    definition.selection,
-    "date",
-  );
+  const sources: UsageSource[] = [definition];
+  if (definition.websocketBilling) {
+    sources.push({
+      dataset: DURABLE_OBJECT_PERIODIC,
+      selection: "sum { inboundWebsocketMsgCount }",
+      aliasSuffix: PERIODIC_ALIAS_SUFFIX,
+    });
+  }
   return `query InstanceUsage(
     $accountId: string!
     $instanceId: string!
@@ -550,33 +646,43 @@ function instanceUsageQuery(definition: InstanceMetricDefinition): string {
   ) {
     viewer {
       accounts(filter: { accountTag: $accountId }) {
-        hourly: ${definition.dataset}(
+        ${sources.map((source) => instanceSourceFields(source, definition.resourceField)).join("\n")}
+      }
+    }
+  }`;
+}
+
+function instanceSourceFields(
+  { dataset, selection, aliasSuffix = "" }: UsageSource,
+  resourceField: string,
+): string {
+  const hourlySelection = withInstanceTimeDimension(selection, "datetimeHour");
+  const dailySelection = withInstanceTimeDimension(selection, "date");
+  return `
+        hourly${aliasSuffix}: ${dataset}(
           limit: 10000
           filter: {
             datetime_geq: $hourlyStart
             datetime_lt: $end
-            ${definition.resourceField}: $instanceId
+            ${resourceField}: $instanceId
           }
         ) { ${hourlySelection} }
-        dailyOlder: ${definition.dataset}(
+        dailyOlder${aliasSuffix}: ${dataset}(
           limit: 10000
           filter: {
             datetime_geq: $trendStart
             datetime_lt: $trendRecent
-            ${definition.resourceField}: $instanceId
+            ${resourceField}: $instanceId
           }
         ) { ${dailySelection} }
-        daily: ${definition.dataset}(
+        daily${aliasSuffix}: ${dataset}(
           limit: 10000
           filter: {
             datetime_geq: $trendRecent
             datetime_lt: $end
-            ${definition.resourceField}: $instanceId
+            ${resourceField}: $instanceId
           }
-        ) { ${dailySelection} }
-      }
-    }
-  }`;
+        ) { ${dailySelection} }`;
 }
 
 function withInstanceTimeDimension(
@@ -594,7 +700,7 @@ function extractInstanceSeries(
   definition: InstanceMetricDefinition,
 ): UsageSeries["points"] {
   if (definition.storage) {
-    return extractR2StorageInstanceSeries(rows, dimension);
+    return extractStorageInstanceSeries(rows, dimension, definition.storage);
   }
   const byTimestamp = new Map<string, number>();
   for (const row of rows) {
@@ -614,11 +720,7 @@ function extractInstanceSeries(
     const value =
       getNumberAtPath(row, definition.valuePath) *
       (definition.multiplier ?? 1);
-    const billable =
-      definition.websocketBilling && isHibernationInvocation(row)
-        ? value / WEBSOCKET_MESSAGE_BILLING_RATIO
-        : value;
-    byTimestamp.set(timestamp, (byTimestamp.get(timestamp) ?? 0) + billable);
+    byTimestamp.set(timestamp, (byTimestamp.get(timestamp) ?? 0) + value);
   }
   return [...byTimestamp.entries()]
     .map(([timestamp, value]) => ({ timestamp, value }))
@@ -658,6 +760,73 @@ function usageQuery(
   selection: string,
   includeTrends: boolean,
 ): string {
+  return usageSourcesQuery([{ dataset, selection }], includeTrends);
+}
+
+function usageSourcesQuery(
+  sources: readonly UsageSource[],
+  includeTrends: boolean,
+): string {
+  const trendVariables = includeTrends
+    ? `
+    $trendStart: Time!
+    $trendRecent: Time!
+    $hourlyStart: Time!
+    $hourlyEnd: Time!`
+    : "";
+  return `query QuotaUsage(
+    $accountId: string!
+    $cycleStart: Time!
+    $recentStart: Time!
+    ${trendVariables}
+    $end: Time!
+  ) {
+    viewer {
+      accounts(filter: { accountTag: $accountId }) {
+        ${sources.map((source) => usageSourceFields(source, includeTrends)).join("\n")}
+      }
+    }
+  }`;
+}
+
+function usageSourceFields(
+  { dataset, selection, aliasSuffix = "" }: UsageSource,
+  includeTrends: boolean,
+): string {
+  const trends = includeTrends
+    ? `
+        hourly${aliasSuffix}: ${dataset}(
+          limit: 10000
+          filter: { datetime_geq: $hourlyStart, datetime_lt: $hourlyEnd }
+        ) { ${withTimeDimension(selection, "datetimeHour")} }
+        dailyOlder${aliasSuffix}: ${dataset}(
+          limit: 10000
+          filter: { datetime_geq: $trendStart, datetime_lt: $trendRecent }
+        ) { ${withTimeDimension(selection, "date")} }
+        daily${aliasSuffix}: ${dataset}(
+          limit: 10000
+          filter: { datetime_geq: $trendRecent, datetime_lt: $end }
+        ) { ${withTimeDimension(selection, "date")} }`
+    : "";
+  return `
+        cycle${aliasSuffix}: ${dataset}(
+          limit: 10000
+          filter: { datetime_geq: $cycleStart, datetime_lt: $end }
+        ) { ${selection} }
+        recent${aliasSuffix}: ${dataset}(
+          limit: 10000
+          filter: { datetime_geq: $recentStart, datetime_lt: $end }
+        ) { ${selection} }
+        ${trends}`;
+}
+
+function storageQuery(
+  { dataset, resourceField, sizeFields }: StorageSource,
+  includeTrends: boolean,
+  includeContributors: boolean,
+): string {
+  const resourceDimension = includeContributors ? ` ${resourceField}` : "";
+  const sizes = `max { ${sizeFields.join(" ")} }`;
   const trendVariables = includeTrends
     ? `
     $trendStart: Time!
@@ -670,76 +839,26 @@ function usageQuery(
         hourly: ${dataset}(
           limit: 10000
           filter: { datetime_geq: $hourlyStart, datetime_lt: $hourlyEnd }
-        ) { ${withTimeDimension(selection, "datetimeHour")} }
+        ) {
+          dimensions { datetimeHour${resourceDimension} }
+          ${sizes}
+        }
         dailyOlder: ${dataset}(
           limit: 10000
           filter: { datetime_geq: $trendStart, datetime_lt: $trendRecent }
-        ) { ${withTimeDimension(selection, "date")} }
+        ) {
+          dimensions { date${resourceDimension} }
+          ${sizes}
+        }
         daily: ${dataset}(
           limit: 10000
           filter: { datetime_geq: $trendRecent, datetime_lt: $end }
-        ) { ${withTimeDimension(selection, "date")} }`
-    : "";
-  return `query QuotaUsage(
-    $accountId: string!
-    $cycleStart: Time!
-    $recentStart: Time!
-    ${trendVariables}
-    $end: Time!
-  ) {
-    viewer {
-      accounts(filter: { accountTag: $accountId }) {
-        cycle: ${dataset}(
-          limit: 10000
-          filter: { datetime_geq: $cycleStart, datetime_lt: $end }
-        ) { ${selection} }
-        recent: ${dataset}(
-          limit: 10000
-          filter: { datetime_geq: $recentStart, datetime_lt: $end }
-        ) { ${selection} }
-        ${trends}
-      }
-    }
-  }`;
-}
-
-function r2StorageQuery(
-  includeTrends: boolean,
-  includeContributors: boolean,
-): string {
-  const bucketDimension = includeContributors ? " bucketName" : "";
-  const trendVariables = includeTrends
-    ? `
-    $trendStart: Time!
-    $trendRecent: Time!
-    $hourlyStart: Time!
-    $hourlyEnd: Time!`
-    : "";
-  const trends = includeTrends
-    ? `
-        hourly: r2StorageAdaptiveGroups(
-          limit: 10000
-          filter: { datetime_geq: $hourlyStart, datetime_lt: $hourlyEnd }
         ) {
-          dimensions { datetimeHour${bucketDimension} }
-          max { payloadSize metadataSize }
-        }
-        dailyOlder: r2StorageAdaptiveGroups(
-          limit: 10000
-          filter: { datetime_geq: $trendStart, datetime_lt: $trendRecent }
-        ) {
-          dimensions { date${bucketDimension} }
-          max { payloadSize metadataSize }
-        }
-        daily: r2StorageAdaptiveGroups(
-          limit: 10000
-          filter: { datetime_geq: $trendRecent, datetime_lt: $end }
-        ) {
-          dimensions { date${bucketDimension} }
-          max { payloadSize metadataSize }
+          dimensions { date${resourceDimension} }
+          ${sizes}
         }`
     : "";
-  return `query R2StorageUsage(
+  return `query StorageUsage(
     $accountId: string!
     $cycleStart: Time!
     $storageStart: Time!
@@ -748,20 +867,20 @@ function r2StorageQuery(
   ) {
     viewer {
       accounts(filter: { accountTag: $accountId }) {
-        cycle: r2StorageAdaptiveGroups(
+        cycle: ${dataset}(
           limit: 10000
           filter: { datetime_geq: $cycleStart, datetime_lt: $end }
         ) {
-          dimensions { date${bucketDimension} }
-          max { payloadSize metadataSize }
+          dimensions { date${resourceDimension} }
+          ${sizes}
         }
-        recent: r2StorageAdaptiveGroups(
+        recent: ${dataset}(
           limit: 10000
           orderBy: [datetime_DESC]
           filter: { datetime_geq: $storageStart, datetime_lt: $end }
         ) {
-          dimensions { datetime${bucketDimension} }
-          max { payloadSize metadataSize }
+          dimensions { datetime${resourceDimension} }
+          ${sizes}
         }
         ${trends}
       }
@@ -769,10 +888,13 @@ function r2StorageQuery(
   }`;
 }
 
-function r2StorageInstanceQuery(
-  definition: InstanceMetricDefinition,
-): string {
-  return `query R2StorageInstanceUsage(
+function storageInstanceQuery({
+  dataset,
+  resourceField,
+  sizeFields,
+}: StorageSource): string {
+  const sizes = `max { ${sizeFields.join(" ")} }`;
+  return `query StorageInstanceUsage(
     $accountId: string!
     $instanceId: string!
     $hourlyStart: Time!
@@ -782,38 +904,38 @@ function r2StorageInstanceQuery(
   ) {
     viewer {
       accounts(filter: { accountTag: $accountId }) {
-        hourly: ${definition.dataset}(
+        hourly: ${dataset}(
           limit: 10000
           filter: {
             datetime_geq: $hourlyStart
             datetime_lt: $end
-            ${definition.resourceField}: $instanceId
+            ${resourceField}: $instanceId
           }
         ) {
           dimensions { datetimeHour }
-          max { payloadSize metadataSize }
+          ${sizes}
         }
-        dailyOlder: ${definition.dataset}(
+        dailyOlder: ${dataset}(
           limit: 10000
           filter: {
             datetime_geq: $trendStart
             datetime_lt: $trendRecent
-            ${definition.resourceField}: $instanceId
+            ${resourceField}: $instanceId
           }
         ) {
           dimensions { date }
-          max { payloadSize metadataSize }
+          ${sizes}
         }
-        daily: ${definition.dataset}(
+        daily: ${dataset}(
           limit: 10000
           filter: {
             datetime_geq: $trendRecent
             datetime_lt: $end
-            ${definition.resourceField}: $instanceId
+            ${resourceField}: $instanceId
           }
         ) {
           dimensions { date }
-          max { payloadSize metadataSize }
+          ${sizes}
         }
       }
     }
@@ -824,8 +946,10 @@ function withTimeDimension(selection: string, dimension: string): string {
   return selection.replace("dimensions {", `dimensions { ${dimension}`);
 }
 
-function extractR2Storage(
+function extractStorage(
   account: Record<string, unknown>,
+  source: StorageSource,
+  names: Record<string, string> = {},
 ): CollectorResult {
   const cycleRows = getArray(account, "cycle");
   const recentRows = getArray(account, "recent");
@@ -840,12 +964,16 @@ function extractR2Storage(
         cycleRows,
         "date",
         1 / (BYTES_PER_GB * DAYS_PER_GB_MONTH),
+        source,
+        names,
       ),
     ],
     recent: [
       latestStorageValue(
         recentRows,
         1 / (BYTES_PER_GB * HOURS_PER_GB_MONTH),
+        source,
+        names,
       ),
     ],
     hourly: [
@@ -853,6 +981,7 @@ function extractR2Storage(
         hourlyRows,
         "datetimeHour",
         1 / (BYTES_PER_GB * HOURS_PER_GB_MONTH),
+        source,
       ),
     ],
     daily: [
@@ -860,14 +989,16 @@ function extractR2Storage(
         dailyRows,
         "date",
         1 / (BYTES_PER_GB * DAYS_PER_GB_MONTH),
+        source,
       ),
     ],
   };
 }
 
-function extractR2StorageInstanceSeries(
+function extractStorageInstanceSeries(
   rows: Record<string, unknown>[],
   dimension: "datetimeHour" | "date",
+  source: StorageSource,
 ): UsageSeries["points"] {
   const multiplier =
     dimension === "date"
@@ -879,7 +1010,7 @@ function extractR2StorageInstanceSeries(
       getStringAtPath(row, ["dimensions", dimension]),
       dimension,
     );
-    const value = storageBytes(row) * multiplier;
+    const value = storageBytes(row, source) * multiplier;
     byTimestamp.set(timestamp, Math.max(byTimestamp.get(timestamp) ?? 0, value));
   }
   return [...byTimestamp.entries()]
@@ -891,38 +1022,43 @@ function storageValueFromRows(
   rows: Record<string, unknown>[],
   dimension: "date" | "datetimeHour",
   multiplier: number,
+  source: StorageSource,
+  names: Record<string, string>,
 ): UsageValue {
-  const byBucketAndTime = storagePeaks(rows, dimension);
-  const byBucket = new Map<string, number>();
-  for (const [key, bytes] of byBucketAndTime) {
-    const bucket = key.slice(key.indexOf("\n") + 1);
-    byBucket.set(bucket, (byBucket.get(bucket) ?? 0) + bytes * multiplier);
+  const byResourceAndTime = storagePeaks(rows, dimension, source);
+  const byResource = new Map<string, number>();
+  for (const [key, bytes] of byResourceAndTime) {
+    const resource = key.slice(key.indexOf("\n") + 1);
+    byResource.set(resource, (byResource.get(resource) ?? 0) + bytes * multiplier);
   }
-  return usageValueFromContributors("r2.storage_gb_month", byBucket);
+  return usageValueFromContributors(source.metric, byResource, names);
 }
 
 function latestStorageValue(
   rows: Record<string, unknown>[],
   multiplier: number,
+  source: StorageSource,
+  names: Record<string, string>,
 ): UsageValue {
-  const latestByBucket = new Map<string, { timestamp: string; bytes: number }>();
+  const latestByResource = new Map<string, { timestamp: string; bytes: number }>();
   for (const row of rows) {
-    const bucket =
-      getOptionalStringAtPath(row, ["dimensions", "bucketName"]) ?? "account";
+    const resource =
+      getOptionalStringAtPath(row, ["dimensions", source.resourceField]) ?? "account";
     const timestamp = getStringAtPath(row, ["dimensions", "datetime"]);
-    const current = latestByBucket.get(bucket);
+    const current = latestByResource.get(resource);
     if (!current || timestamp > current.timestamp) {
-      latestByBucket.set(bucket, { timestamp, bytes: storageBytes(row) });
+      latestByResource.set(resource, { timestamp, bytes: storageBytes(row, source) });
     }
   }
   return usageValueFromContributors(
-    "r2.storage_gb_month",
+    source.metric,
     new Map(
-      [...latestByBucket].map(([bucket, value]) => [
-        bucket,
+      [...latestByResource].map(([resource, value]) => [
+        resource,
         value.bytes * multiplier,
       ]),
     ),
+    names,
   );
 }
 
@@ -930,14 +1066,15 @@ function storageSeriesFromRows(
   rows: Record<string, unknown>[],
   dimension: "date" | "datetimeHour",
   multiplier: number,
+  source: StorageSource,
 ): UsageSeries {
   const byTime = new Map<string, number>();
-  for (const [key, bytes] of storagePeaks(rows, dimension)) {
+  for (const [key, bytes] of storagePeaks(rows, dimension, source)) {
     const timestamp = key.slice(0, key.indexOf("\n"));
     byTime.set(timestamp, (byTime.get(timestamp) ?? 0) + bytes * multiplier);
   }
   return {
-    name: "r2.storage_gb_month",
+    name: source.metric,
     points: [...byTime.entries()]
       .map(([timestamp, value]) => ({ timestamp, value }))
       .sort((left, right) => left.timestamp.localeCompare(right.timestamp)),
@@ -947,6 +1084,7 @@ function storageSeriesFromRows(
 function storagePeaks(
   rows: Record<string, unknown>[],
   dimension: "date" | "datetimeHour",
+  source: StorageSource,
 ): Map<string, number> {
   const peaks = new Map<string, number>();
   for (const row of rows) {
@@ -954,10 +1092,10 @@ function storagePeaks(
       getStringAtPath(row, ["dimensions", dimension]),
       dimension,
     );
-    const bucket =
-      getOptionalStringAtPath(row, ["dimensions", "bucketName"]) ?? "account";
-    const key = `${timestamp}\n${bucket}`;
-    peaks.set(key, Math.max(peaks.get(key) ?? 0, storageBytes(row)));
+    const resource =
+      getOptionalStringAtPath(row, ["dimensions", source.resourceField]) ?? "account";
+    const key = `${timestamp}\n${resource}`;
+    peaks.set(key, Math.max(peaks.get(key) ?? 0, storageBytes(row, source)));
   }
   return peaks;
 }
@@ -969,21 +1107,25 @@ function normalizeTimestamp(
   return dimension === "date" ? `${value}T00:00:00.000Z` : value;
 }
 
-function storageBytes(row: Record<string, unknown>): number {
-  return (
-    getNumberAtPath(row, ["max", "payloadSize"]) +
-    getNumberAtPath(row, ["max", "metadataSize"])
+function storageBytes(
+  row: Record<string, unknown>,
+  source: StorageSource,
+): number {
+  return source.sizeFields.reduce(
+    (total, field) => total + getNumberAtPath(row, ["max", field]),
+    0,
   );
 }
 
 function usageValueFromContributors(
   name: MetricName,
   byResource: ReadonlyMap<string, number>,
+  names: Record<string, string>,
 ): UsageValue {
   const contributors = [...byResource.entries()]
     .map(([id, value]) => ({
       id,
-      name: id === "account" ? "Account-level storage" : id,
+      name: names[id] ?? (id === "account" ? "Account-level storage" : id),
       value,
     }))
     .filter((contributor) => contributor.value > 0)
@@ -1067,27 +1209,46 @@ function isHibernationInvocation(row: Record<string, unknown>): boolean {
 }
 
 /**
- * Rewrites raw Durable Object invocation rows into billable requests. HTTP,
- * alarm and RPC invocations are billed 1:1, while WebSocket events from the
- * Hibernation API (delivered as `hibernation` rows) are billed at 1/20.
+ * Joins the two Durable Objects datasets into rows of billed usage. HTTP,
+ * alarm and RPC invocations are billed 1:1. Incoming WebSocket messages are
+ * billed at 1/20, and arrive as `hibernation` invocations when the object uses
+ * the Hibernation API and as `inboundWebsocketMsgCount` when it does not.
  */
-function billableDurableObjectRows(
-  rows: Record<string, unknown>[],
-): Record<string, unknown>[] {
-  return rows.map((row) => {
-    if (!isHibernationInvocation(row)) {
-      return row;
-    }
-    return {
-      ...row,
-      sum: {
-        ...asRecord(row.sum, "sum"),
-        requests:
-          getNumberAtPath(row, ["sum", "requests"]) /
-          WEBSOCKET_MESSAGE_BILLING_RATIO,
-      },
-    };
-  });
+function billableDurableObjectAccount(
+  account: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    USAGE_WINDOWS.map((window) => [
+      window,
+      [
+        ...getOptionalArray(account, window).map((row) => {
+          const requests = getNumberAtPath(row, ["sum", "requests"]);
+          return {
+            ...row,
+            sum: {
+              requests: isHibernationInvocation(row)
+                ? requests / WEBSOCKET_MESSAGE_BILLING_RATIO
+                : requests,
+              duration: 0,
+              rowsRead: 0,
+              rowsWritten: 0,
+            },
+          };
+        }),
+        ...getOptionalArray(account, `${window}${PERIODIC_ALIAS_SUFFIX}`).map(
+          (row) => ({
+            ...row,
+            sum: {
+              ...asRecord(row.sum, "sum"),
+              requests:
+                getNumberAtPath(row, ["sum", "inboundWebsocketMsgCount"]) /
+                WEBSOCKET_MESSAGE_BILLING_RATIO,
+            },
+          }),
+        ),
+      ],
+    ]),
+  );
 }
 
 function metricFromRows(

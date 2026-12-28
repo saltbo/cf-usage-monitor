@@ -4,6 +4,7 @@ import {
   type MetricContributor,
   type MetricName,
   type UsageSnapshot,
+  usesDailyPeakAverage,
 } from "./metrics";
 import {
   calculateForecastRates,
@@ -294,6 +295,9 @@ function collectorForMetric(metric: MetricName): string {
   if (metric === "r2.storage_gb_month") {
     return "r2_storage";
   }
+  if (metric === "durable_objects.storage_gb_month") {
+    return "durable_objects_storage";
+  }
   return METRICS[metric].product;
 }
 
@@ -497,14 +501,6 @@ function fullDaysAfterCurrentUtcDay(measuredAt: string, periodEnd: string): numb
   const nextUtcDayMs =
     Math.floor(measuredAtMs / DAY_MS) * DAY_MS + DAY_MS;
   return Math.max(0, (Date.parse(periodEnd) - nextUtcDayMs) / DAY_MS);
-}
-
-function usesDailyPeakAverage(metric: MetricName): boolean {
-  const definition = METRICS[metric];
-  return (
-    "usageModel" in definition &&
-    definition.usageModel === "daily_peak_average_30d"
-  );
 }
 
 function utcDay(value: string): { start: string; end: string } {

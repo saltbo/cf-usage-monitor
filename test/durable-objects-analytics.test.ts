@@ -3,6 +3,7 @@ import {
   collectInstanceUsage,
   collectQuotaUsage,
 } from "../src/analytics";
+import { detectQuotaRisks, type MonitorState } from "../src/detection";
 
 // Cloudflare bills incoming WebSocket messages at a 20:1 ratio while the
 // analytics datasets report them at their raw count, so quota usage must be
@@ -130,7 +131,253 @@ describe("Durable Objects analytics", () => {
     expect(request.query).toContain("namespaceId: $instanceId");
     expect(request.query).toContain("dimensions { datetimeHour type }");
   });
+
+  it("bills messages on connections that cannot hibernate at 1/20 [spec: @usage-quota/durable-objects-unhibernated-messages-billed]", async () => {
+    stubDurableObjects({
+      cycle: [invocationRow("broadcaster", "http", 30)],
+      cyclePeriodic: [
+        periodicRow("broadcaster", { inboundWebsocketMsgCount: 4_000 }),
+      ],
+      hourly: [
+        {
+          dimensions: { datetimeHour: HOUR, type: "http" },
+          sum: { requests: 5 },
+        },
+      ],
+      hourlyPeriodic: [
+        {
+          dimensions: { datetimeHour: HOUR },
+          sum: { ...NO_PERIODIC_USAGE, inboundWebsocketMsgCount: 100 },
+        },
+      ],
+    });
+
+    const snapshot = await collectDurableObjects();
+    expect(usage(snapshot, "durable_objects.requests")).toEqual({
+      name: "durable_objects.requests",
+      value: 230,
+      contributors: [{ id: "broadcaster", name: "broadcaster", value: 230 }],
+    });
+
+    const instance = await collectInstanceUsage(
+      "account",
+      "token",
+      "durable_objects.requests",
+      "broadcaster",
+      CYCLE.start,
+      MEASURED_AT,
+    );
+    expect(instance.hourly).toEqual([{ timestamp: HOUR, value: 10 }]);
+  });
+
+  it("measures duration, rows and storage by namespace [spec: @usage-quota/durable-objects-every-allowance]", async () => {
+    stubDurableObjects(
+      {
+        cycle: [invocationRow("matcher", "http", 1)],
+        cyclePeriodic: [
+          periodicRow("matcher", {
+            duration: 100,
+            rowsRead: 5_000,
+            rowsWritten: 70,
+          }),
+          periodicRow("broadcaster", { duration: 300 }),
+        ],
+        dailyPeriodic: [
+          {
+            dimensions: { date: "2026-07-23", namespaceId: "matcher" },
+            sum: { ...NO_PERIODIC_USAGE, duration: 40 },
+          },
+        ],
+      },
+      {
+        cycle: [
+          storageRow("matcher", "2026-07-22", 30_000_000_000),
+          storageRow("matcher", "2026-07-23", 60_000_000_000),
+          storageRow("broadcaster", "2026-07-23", 3_000_000_000),
+        ],
+      },
+    );
+
+    const snapshot = await collectDurableObjects();
+
+    expect(snapshot.failures).toEqual([]);
+    expect(usage(snapshot, "durable_objects.duration_gb_seconds")).toEqual({
+      name: "durable_objects.duration_gb_seconds",
+      value: 400,
+      contributors: [
+        { id: "broadcaster", name: "broadcaster", value: 300 },
+        { id: "matcher", name: "ID matcher", value: 100 },
+      ],
+    });
+    expect(usage(snapshot, "durable_objects.rows_read")).toMatchObject({
+      value: 5_000,
+      contributors: [{ id: "matcher" }],
+    });
+    expect(usage(snapshot, "durable_objects.rows_written")).toMatchObject({
+      value: 70,
+      contributors: [{ id: "matcher" }],
+    });
+    const storage = usage(snapshot, "durable_objects.storage_gb_month");
+    // (30 + 60) GB-days and 3 GB-days over a 30-day month.
+    expect(storage?.value).toBeCloseTo(3.1);
+    expect(storage?.contributors).toEqual([
+      { id: "matcher", name: "ID matcher", value: 3 },
+      { id: "broadcaster", name: "broadcaster", value: 0.1 },
+    ]);
+    expect(
+      snapshot.dailySeries.find(
+        (series) => series.name === "durable_objects.duration_gb_seconds",
+      )?.points,
+    ).toEqual([{ timestamp: "2026-07-23T00:00:00.000Z", value: 40 }]);
+  });
+
+  it("alerts on duration while requests stay within quota [spec: @usage-quota/durable-objects-duration-alerts]", async () => {
+    let state: MonitorState = { metrics: {} };
+    const alerted: string[] = [];
+    // 600 GB-s an hour from 340,000 passes 400,000 within the 180 hours left.
+    for (let hour = 0; hour <= 8; hour += 1) {
+      stubDurableObjects({
+        cycle: [invocationRow("broadcaster", "http", 1_000)],
+        cyclePeriodic: [
+          periodicRow("broadcaster", { duration: 340_000 + hour * 600 }),
+        ],
+        recentPeriodic: [periodicRow("broadcaster", { duration: 600 })],
+      });
+      const measuredAt = new Date(
+        Date.parse(MEASURED_AT) + hour * 60 * 60 * 1_000,
+      ).toISOString();
+      const result = detectQuotaRisks(
+        state,
+        await collectDurableObjects(measuredAt),
+        {
+          alertAfterSamples: 2,
+          recoverySamples: 3,
+          reminderMinutes: 60,
+          policies: {},
+        },
+      );
+      state = result.state;
+      alerted.push(...result.alerts.map((alert) => alert.metric));
+    }
+
+    expect(new Set(alerted)).toEqual(
+      new Set(["durable_objects.duration_gb_seconds"]),
+    );
+  });
+
+  it("keeps the last storage reading when only the storage dataset fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+        String(init?.body).includes("durableObjectsSqlStorageGroups")
+          ? new Response("unavailable", { status: 503 })
+          : graphqlResponse({ cycle: [], recent: [] }),
+      ),
+    );
+    const config = {
+      alertAfterSamples: 2,
+      recoverySamples: 3,
+      reminderMinutes: 60,
+      policies: {},
+    };
+    const incident = {
+      startedAt: CYCLE.start,
+      lastNotifiedAt: MEASURED_AT,
+      notificationCount: 1,
+      worstProjectedRatio: 2,
+    };
+    const previous: MonitorState = {
+      metrics: {
+        "durable_objects.storage_gb_month": {
+          periodStart: CYCLE.start,
+          samples: [],
+          riskStreak: 2,
+          recoveryStreak: 2,
+          incident,
+        },
+      },
+    };
+
+    const result = detectQuotaRisks(
+      previous,
+      await collectDurableObjects(),
+      config,
+    );
+
+    expect(result.recoveries).toEqual([]);
+    expect(
+      result.state.metrics["durable_objects.storage_gb_month"]?.incident,
+    ).toEqual(incident);
+  });
 });
+
+const CYCLE = {
+  start: "2026-07-01T00:00:00.000Z",
+  end: "2026-08-01T00:00:00.000Z",
+};
+const MEASURED_AT = "2026-07-24T12:00:00.000Z";
+const HOUR = "2026-07-24T11:00:00.000Z";
+const NO_PERIODIC_USAGE = {
+  duration: 0,
+  rowsRead: 0,
+  rowsWritten: 0,
+  inboundWebsocketMsgCount: 0,
+};
+
+function collectDurableObjects(measuredAt = MEASURED_AT) {
+  return collectQuotaUsage(
+    "account",
+    "token",
+    CYCLE,
+    measuredAt,
+    { durable_objects: { matcher: "ID matcher" } },
+    true,
+    "durable_objects",
+  );
+}
+
+function usage(
+  snapshot: Awaited<ReturnType<typeof collectQuotaUsage>>,
+  name: string,
+) {
+  return snapshot.values.find((value) => value.name === name);
+}
+
+function stubDurableObjects(
+  compute: Record<string, unknown>,
+  storage: Record<string, unknown> = {},
+): void {
+  const empty = { cycle: [], recent: [], hourly: [], daily: [] };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      graphqlResponse({
+        ...empty,
+        ...(String(init?.body).includes("durableObjectsSqlStorageGroups")
+          ? storage
+          : compute),
+      }),
+    ),
+  );
+}
+
+function periodicRow(
+  namespaceId: string,
+  sum: Partial<typeof NO_PERIODIC_USAGE>,
+): Record<string, unknown> {
+  return {
+    dimensions: { namespaceId },
+    sum: { ...NO_PERIODIC_USAGE, ...sum },
+  };
+}
+
+function storageRow(
+  namespaceId: string,
+  date: string,
+  storedBytes: number,
+): Record<string, unknown> {
+  return { dimensions: { namespaceId, date }, max: { storedBytes } };
+}
 
 function invocationAccount(): Record<string, unknown> {
   return {
